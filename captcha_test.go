@@ -332,3 +332,60 @@ func TestCapGenLength(t *testing.T) {
 		}
 	}
 }
+
+// TestCapDTemplateMatchesSample 校验内联模板与真实浏览器采样样本一致（仅 el 可变）。
+// 服务端会对 d 做跨字段一致性校验，模板被误改会直接导致人机验证被拒，
+// 因此这里做逐字段比对，防止后续维护引入偏差。
+func TestCapDTemplateMatchesSample(t *testing.T) {
+	sample, err := os.ReadFile("testdata/captured_d_edge158.txt")
+	if err != nil {
+		t.Fatalf("读取样本失败: %v", err)
+	}
+	var want, got map[string]any
+	if err := json.Unmarshal(sample, &want); err != nil {
+		t.Fatalf("样本不是合法 JSON: %v", err)
+	}
+	if err := json.Unmarshal([]byte(buildCapD()), &got); err != nil {
+		t.Fatalf("模板不是合法 JSON: %v", err)
+	}
+	// el 为脚本运行耗时，允许随机化
+	want["el"] = 0
+	got["el"] = 0
+	wb, _ := json.Marshal(want)
+	gb, _ := json.Marshal(got)
+	if string(wb) != string(gb) {
+		t.Errorf("模板与真实样本不一致：\n got len=%d\n want len=%d", len(gb), len(wb))
+	}
+
+	// 载荷内各处 UA 必须与请求头 UA 一致（服务端会交叉比对）
+	var full struct {
+		UA string `json:"ua"`
+		P  struct {
+			UA      string `json:"ua"`
+			MainNav struct {
+				UA string `json:"ua"`
+			} `json:"mainNav"`
+			WorkerNav struct {
+				UA string `json:"ua"`
+			} `json:"workerNav"`
+		} `json:"p"`
+		HP struct {
+			Nav struct {
+				UA string `json:"ua"`
+			} `json:"nav"`
+		} `json:"hp"`
+	}
+	if err := json.Unmarshal([]byte(buildCapD()), &full); err != nil {
+		t.Fatalf("模板解析失败: %v", err)
+	}
+	for name, ua := range map[string]string{
+		"p.ua":           full.P.UA,
+		"p.mainNav.ua":   full.P.MainNav.UA,
+		"p.workerNav.ua": full.P.WorkerNav.UA,
+		"hp.nav.ua":      full.HP.Nav.UA,
+	} {
+		if ua != userAgent {
+			t.Errorf("%s = %q 与请求头 userAgent %q 不一致", name, ua, userAgent)
+		}
+	}
+}

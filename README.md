@@ -9,7 +9,7 @@ Go 实现的常驻签到服务，**支持多账号 + Web 可视化配置 + 浏�
 - ✅ 多账号：每个账号独立 Cookie、启用开关、签到统计（连续/本月/累计/最长）
 - ✅ Web 管理页面：可视化增删改查账号、手动签到、配置签到时间、查看日志
 - ✅ 定时签到：常驻运行，每天到点自动签到所有启用账号
-- ✅ 自动人机验证：内置 cap.js 工作量证明（PoW）求解与验证脚本复刻（已适配 2026-11 新版 instrumentation 协议：state 混叠 + 加密指纹载荷 d），全自动通过签到前的人机验证
+- ✅ 自动人机验证：内置 cap.js 工作量证明（PoW）求解与验证脚本复刻（已适配 2026-12 新版 instrumentation 协议：state 混叠 + 环境指纹载荷 d），全自动通过签到前的人机验证
 - ✅ 系统代理感知：自动读取 Windows 系统代理设置（浏览器同款行为）；论坛对部分地区做了访问限制，需代理环境的用户无需额外配置
 - ✅ 微信通知：通过 Server酱 推送签到结果到微信（成功/失败/失效均推送）
 - ✅ Telegram 通知：通过 Telegram Bot 推送签到结果（与微信独立开关，可同时启用），支持自动获取 Chat ID
@@ -114,6 +114,24 @@ node testdata/gen_expected.js
 LIVE_CAP=1    go test -run TestLiveSolveCaptcha -v .   # 校验人机验证可换取 cap-token
 LIVE_SIGNIN=1 go test -run TestLiveDoSignin -v .       # 用 data.json 首个账号走完整签到
 ```
+
+### 人机验证被拒时如何更新指纹载荷
+
+若签到提示 `人机验证失败: Blocked by instrumentation (automated_browser_detected)`，说明服务端更换了 instrumentation 脚本（d 载荷的字段集合随之变化），需要重新采样一份真实浏览器的 d：
+
+```bash
+# 打开签到页并截图，再按截图里的「点击验证你不是机器人」坐标自动点击
+node tools/cap_probe.js
+CLICK_XY=700,403 node tools/cap_probe.js
+```
+
+工具会在当前目录生成 `captured_d_*.txt`（即 redeem 请求体中的 `instr.d`）。确认其中 `ag` 为空、`hp.cdp` 为 `false` 后：
+
+1. 用该内容替换 `captcha.go` 中的 `capDTemplate`
+2. 把 `signin.go` 的 `userAgent` 同步为样本里的 UA（`go test -run TestCapDTemplateMatchesSample` 会校验一致性）
+3. 跑 `LIVE_CAP=1 go test -run TestLiveSolveCaptcha -v .` 确认能换取 cap-token
+
+> 采样工具只启用 CDP 的 Network/Page/Input 域，**不能启用 Runtime 域**：验证脚本会用 `console.debug` + `Error.prepareStackTrace` 陷阱探测调试器，探测到会直接上报 `blocked:true`，样本即失效。
 
 ### 2. 添加账号（二选一）
 
