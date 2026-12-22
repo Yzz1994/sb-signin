@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/base64"
 	"encoding/json"
-	"math"
 	"os"
 	"strconv"
 	"testing"
@@ -215,36 +214,6 @@ func TestSerializeCapturedD(t *testing.T) {
 	}
 }
 
-// anyToJV 将 encoding/json 解析结果转为 jv 树
-func anyToJV(v any) jv {
-	switch x := v.(type) {
-	case nil:
-		return jvNull{}
-	case bool:
-		return jvBool(x)
-	case float64:
-		if x == math.Trunc(x) && math.Abs(x) < 1e15 {
-			return jvInt(int64(x))
-		}
-		return jvNum(x)
-	case string:
-		return jvStr(x)
-	case []any:
-		arr := make(jvArr, 0, len(x))
-		for _, e := range x {
-			arr = append(arr, anyToJV(e))
-		}
-		return arr
-	case map[string]any:
-		obj := make(jvObj, len(x))
-		for k, e := range x {
-			obj[k] = anyToJV(e)
-		}
-		return obj
-	}
-	return jvNull{}
-}
-
 // TestEvalJSExpr 校验表达式解释器的 32 位运算语义
 func TestEvalJSExpr(t *testing.T) {
 	vars := map[string]int64{"a": 255, "b": 16, "c": 7}
@@ -345,7 +314,7 @@ func TestCapDTemplateMatchesSample(t *testing.T) {
 	if err := json.Unmarshal(sample, &want); err != nil {
 		t.Fatalf("样本不是合法 JSON: %v", err)
 	}
-	if err := json.Unmarshal([]byte(buildCapD()), &got); err != nil {
+	if err := json.Unmarshal([]byte(capDTemplate), &got); err != nil {
 		t.Fatalf("模板不是合法 JSON: %v", err)
 	}
 	// el 为脚本运行耗时，允许随机化
@@ -375,7 +344,7 @@ func TestCapDTemplateMatchesSample(t *testing.T) {
 			} `json:"nav"`
 		} `json:"hp"`
 	}
-	if err := json.Unmarshal([]byte(buildCapD()), &full); err != nil {
+	if err := json.Unmarshal([]byte(capDTemplate), &full); err != nil {
 		t.Fatalf("模板解析失败: %v", err)
 	}
 	for name, ua := range map[string]string{
@@ -387,5 +356,97 @@ func TestCapDTemplateMatchesSample(t *testing.T) {
 		if ua != userAgent {
 			t.Errorf("%s = %q 与请求头 userAgent %q 不一致", name, ua, userAgent)
 		}
+	}
+}
+
+// TestEncodeInstrD 校验 d 的加密封装与脚本内实现逐字节一致
+// （期望值由 Node.js 按 testdata/instr_v3.js 中的编码函数算出）
+func TestEncodeInstrD(t *testing.T) {
+	js := `var ssg2tf1f=function(s){var b=new TextEncoder().encode(s),x=1195901454|0,c=182,o=[];for(var i=0;i<b.length;i++){x^=x<<13;x^=x>>>17;x^=x<<5;c=b[i]^(x&255)^c;o.push(c)}`
+	plain := `{"ag":[],"el":977,"v":1}`
+	if got, want := encodeInstrD(js, plain), "B3kOi6io+UYpWSTi4qfvb6YRUvj0XVWS"; got != want {
+		t.Errorf("encodeInstrD = %q, want %q", got, want)
+	}
+	// 脚本不带编码函数时原样返回明文（旧协议）
+	if got := encodeInstrD("var x=1;", plain); got != plain {
+		t.Errorf("旧协议应返回明文，got %q", got)
+	}
+}
+
+// TestCapLayoutD 校验能从 2026-12 版样例脚本反推布局种子，
+// 并生成服务端 closeLayout 可还原的别名 d。
+func TestCapLayoutD(t *testing.T) {
+	buf, err := os.ReadFile("testdata/instr_v3.js")
+	if err != nil {
+		t.Fatalf("读取 instr_v3.js 失败: %v", err)
+	}
+	js := string(buf)
+	seed, ok := capLayoutSeed(js)
+	if !ok {
+		t.Fatal("布局种子反推失败")
+	}
+
+	d, err := buildCapD(js)
+	if err != nil {
+		t.Fatalf("生成 d 失败: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(d), &parsed); err != nil {
+		t.Fatalf("d 不是合法 JSON: %v", err)
+	}
+	// 服务端要求 canonical（键排序）序列化
+	if got := serializeJS(anyToJV(parsed)); got != d {
+		t.Error("d 不是与 JSON.stringify 等价的 canonical 序列化")
+	}
+
+	// 顶层键必须能按种子还原为服务端认识的字段
+	aliasToKey := make(map[string]string, len(capDATAKeys))
+	for k := range capDATAKeys {
+		aliasToKey[capLayoutAlias(seed, "t:", k)] = k
+	}
+	seen := make(map[string]bool, len(parsed))
+	for k := range parsed {
+		key, ok := aliasToKey[k]
+		if !ok {
+			t.Errorf("d 含无法还原的顶层字段 %q", k)
+			continue
+		}
+		seen[key] = true
+	}
+	for _, k := range []string{"v", "el", "p", "ag", "hp", "vp", "ia", "bh", "ce"} {
+		if !seen[k] {
+			t.Errorf("d 缺少字段 %s", k)
+		}
+	}
+
+	// 指纹字段（p 内部）也必须使用别名，且都能反查回真实字段名
+	p, _ := parsed[capLayoutAlias(seed, "t:", "p")].(map[string]any)
+	if len(p) < 20 {
+		t.Fatalf("指纹字段数量异常: %d", len(p))
+	}
+	probeKeys := make(map[string]string, len(p))
+	for k := range p {
+		for _, real := range []string{"ua", "mainNav", "sg", "tamper", "glsh", "workerNav", "hev", "webglRenderer"} {
+			if capLayoutAlias(seed, "p:", real) == k {
+				probeKeys[k] = real
+			}
+		}
+	}
+	for _, real := range []string{"ua", "mainNav", "sg", "tamper"} {
+		found := false
+		for _, v := range probeKeys {
+			if v == real {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("指纹缺少字段 %s 的别名", real)
+		}
+	}
+
+	// el 为脚本运行耗时，必须在合理范围
+	el, _ := parsed[capLayoutAlias(seed, "t:", "el")].(float64)
+	if el < 100 || el > 5000 {
+		t.Errorf("el = %v 超出合理范围", el)
 	}
 }

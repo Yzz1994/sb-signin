@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"regexp"
@@ -161,6 +162,11 @@ var (
 	reInstrCSFn   = regexp.MustCompile(`function (\w+)\(a,b,c\)\{function F\(d\)\{this\.v=function\(\)\{return this\.k\^d;`)
 	reInstrGMFn   = regexp.MustCompile(`function (\w+)\(x,y,z\)\{var d=document\.createElement\('div'\)`)
 	reTernary     = regexp.MustCompile(`navigator\.userAgent\s*\?\s*(\d+)\s*:\s*(\d+)`)
+	// 新版脚本（2026-12 起）会把 d 明文再经 TextEncoder + xorshift32 + 逐字节异或 + base64 编码：
+	//   var e=function(s){var b=new TextEncoder().encode(s),x=<seed>|0,c=<seed2>,o=[];...btoa(...)}
+	reInstrDEnc = regexp.MustCompile(`TextEncoder\(\)\.encode\(\w+\),\w+=(-?\d+)\|0,\w+=(-?\d+)`)
+	// 新版脚本布局别名字段名（k+base36），用于反推布局种子与字段别名单
+	reLayoutAliasName = regexp.MustCompile(`k[a-z0-9]{2,12}`)
 )
 
 // extractCapEndpoint 从签到页 HTML 中取出人机验证接口地址（带结尾斜杠）
@@ -234,7 +240,10 @@ func buildInstr(encoded string) (map[string]any, error) {
 		return nil, err
 	}
 	if mixed, d, err := buildInstrNew(js, state); err == nil {
-		return map[string]any{"i": nm[1], "state": mixed, "d": d}, nil
+		return map[string]any{"i": nm[1], "state": mixed, "d": encodeInstrD(js, d)}, nil
+	} else if reInstrDEnc.MatchString(js) {
+		// 新协议（带 d 加密与布局别名）无法回退到旧载荷，直接报错便于定位
+		return nil, err
 	}
 	return map[string]any{
 		"i":     nm[1],
@@ -253,12 +262,42 @@ func buildInstr(encoded string) (map[string]any, error) {
 //	out["n2"]=((s2^C2^Z2)&0x7FFFFFFF)%900000+100000
 //	out["n3"]=((s3^C3)&0x7FFFFFFF)%900000+100000
 func buildInstrNew(js string, raw map[string]any) (map[string]any, string, error) {
-	d := buildCapD()
+	d, err := buildCapD(js)
+	if err != nil {
+		return nil, "", err
+	}
 	mixed, err := mixCapState(js, raw, d)
 	if err != nil {
 		return nil, "", err
 	}
 	return mixed, d, nil
+}
+
+// encodeInstrD 按脚本中的编码函数把 d 明文转成上报值。
+// 2026-12 起的脚本上报 d 前会再包一层：UTF-8 字节流逐字节与 xorshift32 输出及前一字节
+// 异或，再 base64（脚本内的 ssg2tf1f / 等价实现）。其中两个种子常量随脚本随机生成，
+// 需从脚本中解析；脚本未带该编码时原样返回明文（旧协议行为）。
+func encodeInstrD(js, plain string) string {
+	m := reInstrDEnc.FindStringSubmatch(js)
+	if m == nil {
+		return plain
+	}
+	xv, err1 := strconv.ParseInt(m[1], 10, 64)
+	cv, err2 := strconv.ParseInt(m[2], 10, 64)
+	if err1 != nil || err2 != nil {
+		return plain
+	}
+	x := int32(xv)
+	c := int32(cv)
+	enc := make([]byte, 0, len(plain))
+	for i := 0; i < len(plain); i++ {
+		x ^= x << 13
+		x ^= int32(uint32(x) >> 17)
+		x ^= x << 5
+		c = (int32(plain[i]) ^ (x & 255) ^ c) & 0xff
+		enc = append(enc, byte(c))
+	}
+	return base64.StdEncoding.EncodeToString(enc)
 }
 
 // mixCapState 按脚本常量将原始 state 与 d 载荷校验值混叠，得到最终上报的 state。
@@ -381,7 +420,7 @@ func (s jvStr) write(sb *strings.Builder) {
 			case '\t':
 				sb.WriteString(`\t`)
 			default:
-				fmt.Fprintf(sb, `\u0%x`, c)
+				fmt.Fprintf(sb, `\u%04x`, c)
 			}
 		default:
 			sb.WriteByte(c)
@@ -393,7 +432,57 @@ func (s jvStr) write(sb *strings.Builder) {
 type jvNum float64
 
 func (n jvNum) write(sb *strings.Builder) {
-	sb.WriteString(strconv.FormatFloat(float64(n), 'f', -1, 64))
+	sb.WriteString(jsNumberString(float64(n)))
+}
+
+// jsNumberString 复刻 JavaScript 的 Number.prototype.toString（JSON.stringify 用的格式）：
+// 最短往返数字串 + ECMA-262 的指数/十进制切换阈值（指数形式仅用于 n>21 或 n≤-6）。
+func jsNumberString(f float64) string {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return "null" // JSON.stringify 对 NaN/Infinity 输出 null
+	}
+	if f == 0 {
+		return "0" // -0 也输出 0
+	}
+	neg := f < 0
+	if neg {
+		f = -f
+	}
+	if f == math.Trunc(f) && f < 1e21 {
+		s := strconv.FormatFloat(f, 'f', -1, 64)
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	// 科学计数法最短表示：d[.ddd]e±XX
+	s := strconv.FormatFloat(f, 'e', -1, 64)
+	ei := strings.IndexByte(s, 'e')
+	mant, expStr := s[:ei], s[ei+1:]
+	exp, _ := strconv.Atoi(expStr)
+	digits := strings.Replace(mant, ".", "", 1)
+	k := len(digits)
+	n := exp + 1 // value = 0.digits × 10^n
+	var out string
+	switch {
+	case k <= n && n <= 21:
+		out = digits + strings.Repeat("0", n-k)
+	case 0 < n && n <= 21:
+		out = digits[:n] + "." + digits[n:]
+	case -6 < n && n <= 0:
+		out = "0." + strings.Repeat("0", -n) + digits
+	default:
+		if k == 1 {
+			out = digits
+		} else {
+			out = digits[:1] + "." + digits[1:]
+		}
+		out += fmt.Sprintf("e%+d", n-1)
+	}
+	if neg {
+		return "-" + out
+	}
+	return out
 }
 
 type jvInt int64
@@ -439,19 +528,167 @@ func serializeJV(v jv) string {
 	return sb.String()
 }
 
-// capDTemplate 新版上报的 d 载荷模板：取自真实浏览器环境（Edge 158 / Win11 /
+// capDTemplate d 载荷模板（**标准字段名**）：取自真实浏览器环境（Edge 158 / Win11 /
 // GTX 1650 / 1280x900 窗口 / 1920x1080 屏）的完整抓包样本，已经服务端校验通过。
 // 服务端对 d 做跨字段一致性校验（UA、品牌列表、sg 探测块、窗口度量等需互相
-// 吻合），且新版脚本的字段集合（eme/kbd/lc/mc/nl/mct/sg/urlq/ws …）与旧版差异很大，
-// 手工拼装的组合实测会被拒（automated_browser_detected / failed_challenge），
-// 故整体沿用实测值，仅随机化 el（instrumentation 脚本运行耗时毫秒数）。
+// 吻合），所以字段值必须源自真实环境，手工拼装会被拒。
+//
+// 2026-12 起 cap.js 每个 challenge 会随机重命名这份数据的字段名（布局别名）并把
+// d 加密上报，因此本模板不能直接发出：buildCapD 会从下发的脚本反推布局种子，
+// 把顶层字段（ns "t:"）与指纹字段（ns "p:"）换成当次别名后再序列化。
+// 维护时只需保证本模板的字段值与真实浏览器一致，无需关心别名。
 // 与 d 内各 ua 字段一致：signin.go 中的 userAgent 必须同步为该 UA。
-// 若日后失效：用真实浏览器完成一次签到页验证，抓 redeem 请求体中的 instr.d 重新采样。
+// 若日后失效：用真实浏览器完成一次签到页验证，抓 redeem 请求体中的 instr.d 解出明文后重新采样。
 const capDTemplate = `{"ag":[],"bh":null,"ce":0,"el":587,"hp":{"cdp":false,"dm":false,"doc":false,"ec":[0,0,0],"ha":["lang","data-reply-view-days"],"nav":{"brands":"Chromium/158,Not.A/Brand/24,Microsoft Edge/158","ddg":false,"hc":12,"languages":"zh-CN,en,en-GB,en-US","platform":"Win32","ua":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0","webdriver":false}},"ia":null,"p":{"activeText":["rgb(0, 102, 204)",false],"cv":[1,2154],"deviceMemory":32,"em":[175.75,86],"eme":1,"engine":{"hasChrome":true,"hasMozInnerScreenX":false},"evalLen":33,"fm":1320.44,"fontWidths":[1320.44,900,900,1200.88,1156.97,1080.19,1213.5,1320.44,1320.44,1320.44,1320.44,1215.84,1203.86,1122.47,1320.44,1320.44,1320.44],"glsh":{"r":"ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00002188) Direct3D11 vs_5_0 ps_5_0, D3D11)","t":"hlsl"},"gpu":{"a":"turing","f":false,"n":false,"v":"nvidia"},"hev":{"ar":"x86","bi":"64","fl":"Chromium,Not.A/Brand,Microsoft Edge","fv":"158.0.4370.61","pv":"15.0.0"},"ig":[],"isExtended":true,"juggler":null,"kbd":["q","z"],"langs":[4,true],"lc":[2147483647,false],"lies":[],"mainNav":{"brands":"Chromium/158,Not.A/Brand/24,Microsoft Edge/158","brave":false,"cn":1,"ddg":false,"gl":"ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00002188) Direct3D11 vs_5_0 ps_5_0, D3D11)","hc":12,"languages":"zh-CN,en,en-GB,en-US","platform":"Win32","tz":"Asia/Shanghai","ua":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"},"maxTouchPoints":10,"mc":[1,1],"mct":false,"na":255,"nl":1,"no":[],"oscpu":"__undefined","outerWH":[1280,900],"pdfViewerEnabled":true,"plugins":{"length":5},"productSub":"20030107","screen":{"dpr":1,"height":1080,"width":1920},"sd":[],"sg":{"attackGlobals":{"s":0,"v":[]},"automationMarkers":{"s":0,"v":[]},"createElementOverride":{"s":0,"v":false},"cssTrigonometry":{"s":0,"v":"calc(0.512965px)"},"deviceMemory":{"s":0,"v":32},"eventIsTrusted":{"s":0,"v":false},"fontList":{"s":0,"v":["Bahnschrift","Calibri","Cambria","Candara","Cascadia Code","Consolas","Constantia","Corbel","Ebrima","Franklin Gothic Medium","Gabriola","Gadugi","HoloLens MDL2 Assets","Ink Free","Javanese Text","Leelawadee UI","Lucida Console","Malgun Gothic","Microsoft YaHei","Myanmar Text","Nirmala UI","Roboto","Segoe Fluent Icons","Segoe MDL2 Assets","Segoe UI Emoji","Segoe UI Variable Display","Sitka Text","Yu Gothic"]},"frameWebdriver":{"s":0,"v":false},"getterToStringTrap":{"s":0,"v":false},"hardwareConcurrency":{"s":0,"v":12},"instanceOverrides":{"s":0,"v":[]},"intlLocale":{"s":0,"v":"zh-CN"},"languages":{"s":0,"v":["zh-CN","en","en-GB","en-US"]},"languagesWritable":{"s":0,"v":false},"mathRandom":{"s":0,"v":[1329703085,864739863,2089795363,877691908,698303359,2000426390]},"mathResults":{"s":0,"v":[1.4470237543681796,691.4686750787736,1.4134993745354596,1.6472311463710958,0.4636476090008061,1.4722194895832204,0.1746721990082397,4.641588833612779,0.873119622676856,11013.232920103324,36315.502674246636,0.6487212707001282,1.9459101490553132,2.302585092994046,0.8450980400142568,2.807354922057604,0.8178819121159085,10.017874927409903,1.4214488238747245,0.6043677771171635,1.9275814160560206e-50]},"mimeTypePrototypes":{"s":0,"v":true},"monochromeDepth":{"s":0,"v":0},"nanSignByte":{"s":0,"v":255},"navigatorMethodNames":{"s":0,"v":[]},"nodeProcess":{"s":-1,"v":null},"oscpu":{"s":-1,"v":null},"pdfViewerEnabled":{"s":0,"v":true},"platform":{"s":0,"v":"Win32"},"pluginPrototypes":{"s":0,"v":true},"radioFontFamily":{"s":-1,"v":null},"strippedBrowser":{"s":0,"v":false},"timezone":{"s":0,"v":"Asia/Shanghai"},"touchSupport":{"s":0,"v":[10,false,false]},"userAgent":{"s":0,"v":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"},"vendor":{"s":0,"v":"Google Inc."},"vendorGlobals":{"s":0,"v":["chrome"]},"webgl2Limits":{"s":0,"v":[16384,16384,16384,32767,32767,16,16,32,16,4095,1024,30,1,1,1,1024,2048,2048,8,8,8,24,65536,12,12,16380,4096,120,120,120,2,4294967294,256,4]},"webglRenderer":{"s":0,"v":"ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00002188) Direct3D11 vs_5_0 ps_5_0, D3D11)"}},"sm":1,"stealth":{"iframe":false,"runtime":false},"tamper":{"fnToString":true,"getImageData":true,"getParameterWebGL":true,"permissionsQuery":true,"toDataURL":true},"tzo":0,"ua":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0","uaData":{"brands":["Chromium/158","Not.A/Brand/24","Microsoft Edge/158"],"mobile":false},"uaDataPresent":true,"urlq":"file:///Q:/","voices":[324,0],"webdriver":false,"workerNav":{"brands":"Chromium/158,Not.A/Brand/24,Microsoft Edge/158","brave":false,"cn":1,"ddg":false,"gl":"ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 (0x00002188) Direct3D11 vs_5_0 ps_5_0, D3D11)","hc":12,"languages":"zh-CN,en,en-GB,en-US","platform":"Win32","tz":"Asia/Shanghai","ua":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"},"ws":4},"v":1,"vp":[1256,808]}`
 
-// buildCapD 由模板生成 d 载荷（随机化 el）
-func buildCapD() string {
-	return strings.Replace(capDTemplate, `"el":587`, fmt.Sprintf(`"el":%d`, 400+rand.Intn(900)), 1)
+// capDATAKeys 服务端接受的 d 顶层字段（对应 cap.js 的 DATA_KEYS）
+var capDATAKeys = map[string]bool{
+	"v": true, "el": true, "p": true, "vp": true, "hp": true,
+	"ag": true, "ia": true, "bh": true, "ce": true, "lw": true, "is": true, "wa": true,
+}
+
+// primeInv 是 FNV-1a 乘法常量 16777619 在 mod 2^32 下的逆元
+const primeInv uint32 = 899433627
+
+// hashSeed 反推满足 fnv1a32(s, seed) == target 的 seed。
+// FNV-1a 每步 h=(h^c)*prime，prime 为奇数、模 2^32 可逆，故可逐字符逆推。
+func hashSeed(s string, target uint32) uint32 {
+	h := target
+	for i := len(s) - 1; i >= 0; i-- {
+		h *= primeInv
+		h ^= uint32(s[i])
+	}
+	return h
+}
+
+// capLayoutAlias 复刻 cap.js 的 layoutAlias：字段名混淆为 "k"+base36(fnv(key))
+func capLayoutAlias(seed uint32, ns, key string) string {
+	return "k" + strconv.FormatUint(uint64(fnv1a32(ns+key, seed)), 36)
+}
+
+// capLayoutSeed 反推脚本使用的布局种子。
+// 2026-12 起 cap.js 每个 challenge 随机生成布局种子，把 d 的顶层字段（ns "t:"）
+// 与指纹字段（ns "p:"）名全部替换为别名；服务端按同一 seed 还原字段名，
+// 所以固定的 d 模板已无法使用，必須从脚本里的别名反推 seed。
+// 做法：假定某个别名对应 "v"，用可逆 FNV 反推出 seed，再用 el/p/ag/hp/vp
+// 的别名是否同时出现在脚本中验证。
+func capLayoutSeed(js string) (uint32, bool) {
+	names := reLayoutAliasName.FindAllString(js, -1)
+	if len(names) == 0 {
+		return 0, false
+	}
+	set := make(map[string]bool, len(names))
+	for _, a := range names {
+		set[a] = true
+	}
+	for _, a := range names {
+		v, err := strconv.ParseUint(a[1:], 36, 32)
+		if err != nil {
+			continue
+		}
+		seed := hashSeed("t:v", uint32(v))
+		if seed == 0 || seed > 0x7ffffffe {
+			continue
+		}
+		ok := true
+		for _, k := range []string{"el", "p", "ag", "hp", "vp"} {
+			if !set[capLayoutAlias(seed, "t:", k)] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return seed, true
+		}
+	}
+	return 0, false
+}
+
+// buildCapD 由模板生成 d 明文：按脚本的布局种子把顶层与指纹字段名换成别名，
+// 并随机化 el（脚本运行耗时毫秒数）。服务端会 closeLayout 还原字段名并做
+// canonical 序列化校验，因此键名、键集合、序列化顺序都必须与真实脚本一致：
+// 仅保留当前脚本确实采集到的字段（未被采集的字段服务端 closeLayout 会丢弃）。
+func buildCapD(js string) (string, error) {
+	seed, ok := capLayoutSeed(js)
+	if !ok {
+		// 旧协议脚本（无字段别名）：沿用明文模板，仅随机化 el
+		if reInstrDEnc.MatchString(js) {
+			return "", errors.New("人机验证脚本布局无法解析（字段别名种子缺失）")
+		}
+		return strings.Replace(capDTemplate, `"el":587`, fmt.Sprintf(`"el":%d`, 400+rand.Intn(900)), 1), nil
+	}
+	aliasSet := make(map[string]bool)
+	for _, a := range reLayoutAliasName.FindAllString(js, -1) {
+		aliasSet[a] = true
+	}
+
+	tpl := map[string]any{}
+	if err := json.Unmarshal([]byte(capDTemplate), &tpl); err != nil {
+		return "", fmt.Errorf("指纹模板解析失败: %w", err)
+	}
+	tpl["el"] = float64(400 + rand.Intn(900))
+
+	out := make(map[string]any, len(tpl))
+	for k, v := range tpl {
+		if !capDATAKeys[k] {
+			continue
+		}
+		alias := capLayoutAlias(seed, "t:", k)
+		if !aliasSet[alias] {
+			// 脚本未采集该字段（如启用 noWasm 时才有 wa）
+			continue
+		}
+		if k == "p" {
+			p, _ := v.(map[string]any)
+			np := make(map[string]any, len(p))
+			for pk, pv := range p {
+				pa := capLayoutAlias(seed, "p:", pk)
+				if aliasSet[pa] {
+					np[pa] = pv
+				}
+			}
+			v = np
+		}
+		out[alias] = v
+	}
+	if len(out) < 5 {
+		return "", errors.New("人机验证脚本布局无法解析（字段别名不匹配）")
+	}
+	return serializeJS(anyToJV(out)), nil
+}
+
+// serializeJS 序列化为与 JSON.stringify 等价的紧凑字符串（键排序）
+func serializeJS(v jv) string {
+	var sb strings.Builder
+	v.write(&sb)
+	return sb.String()
+}
+
+// anyToJV 将 encoding/json 解析结果转为 jv 树（与脚本 duga4 一致：键排序）
+func anyToJV(v any) jv {
+	switch x := v.(type) {
+	case nil:
+		return jvNull{}
+	case bool:
+		return jvBool(x)
+	case float64:
+		return jvNum(x)
+	case string:
+		return jvStr(x)
+	case []any:
+		arr := make(jvArr, 0, len(x))
+		for _, e := range x {
+			arr = append(arr, anyToJV(e))
+		}
+		return arr
+	case map[string]any:
+		obj := make(jvObj, len(x))
+		for k, e := range x {
+			obj[k] = anyToJV(e)
+		}
+		return obj
+	}
+	return jvNull{}
 }
 
 // evalInstrState 复刻 instrumentation 脚本中 state 的确定性计算。

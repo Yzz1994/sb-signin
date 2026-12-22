@@ -5,6 +5,10 @@
 // 一份 d 载荷，替换 captcha.go 中的 capDTemplate（并把 signin.go 的 userAgent
 // 同步为样本里的 UA）。
 //
+// 注意：2026-12 起服务端下发的 d 是加密后的 base64 串（字段名也按每个
+// challenge 随机别名化），因此工具保存的是原始密文；需配合当次下发的脚本
+// （testdata/instr_v3.js）里的编码常量解出明文，再用明文更新 capDTemplate。
+//
 // 用法：
 //   node tools/cap_probe.js                      # 打开签到页并截图，交互式
 //   CLICK_XY=700,403 node tools/cap_probe.js     # 自动点击「点击验证你不是机器人」
@@ -13,7 +17,7 @@
 // 注意：只启用 Network/Page/Input 域，绝不启用 Runtime 域 —— instrumentation
 // 脚本会通过 console.debug + Error.prepareStackTrace 陷阱探测 CDP 调试器，
 // 一旦探测到就会上报 blocked:true，采到的样本无法使用。
-// 采样完成后检查输出里的 ag 为空、hp.cdp 为 false。
+// 采样完成后检查明文里的 ag 为空、hp.cdp 为 false。
 const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -74,10 +78,15 @@ async function main() {
       const body = JSON.parse(r.postData);
       const d = body && body.instr && body.instr.d;
       if (!d) return;
-      const parsed = JSON.parse(d);
       const out = `captured_d_${Date.now()}.txt`;
       fs.writeFileSync(out, d);
       console.log('已保存样本:', out);
+      if (/^[A-Za-z0-9+/]+={0,2}$/.test(d) && !d.startsWith('{')) {
+        console.log('  样本为加密后的 base64（2026-12 起的协议）：请用当次 instrumentation 脚本里的');
+        console.log('  TextEncoder/xorshift 常量解出明文后再更新 capDTemplate，详见 README。');
+        return;
+      }
+      const parsed = JSON.parse(d);
       console.log('  校验提示 -> ag:', JSON.stringify(parsed.ag), ' hp.cdp:', parsed.hp && parsed.hp.cdp);
     } catch (e) {
       console.error('解析 redeem 请求体失败:', e.message);
