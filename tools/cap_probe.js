@@ -69,8 +69,23 @@ async function main() {
   const S = sessionId;
   const s = (m, p) => send(m, p, S);
 
+  const reqUrl = new Map();
   handlers.push(m => {
     if (m.sessionId !== S) return;
+    if (m.method === 'Network.responseReceived') {
+      if (m.params.response.url.includes('/challenge')) reqUrl.set(m.params.requestId, m.params.response.url);
+      return;
+    }
+    if (m.method === 'Network.loadingFinished' && reqUrl.has(m.params.requestId)) {
+      reqUrl.delete(m.params.requestId);
+      send('Network.getResponseBody', { requestId: m.params.requestId }, S).then(res => {
+        if (!res || !res.body) return;
+        const out = `captured_challenge_${Date.now()}.json`;
+        fs.writeFileSync(out, res.body);
+        console.log('已保存 challenge 响应:', out);
+      });
+      return;
+    }
     if (m.method !== 'Network.requestWillBeSent') return;
     const r = m.params.request;
     if (!r.url.includes('/redeem') || !r.postData) return;
@@ -78,12 +93,14 @@ async function main() {
       const body = JSON.parse(r.postData);
       const d = body && body.instr && body.instr.d;
       if (!d) return;
-      const out = `captured_d_${Date.now()}.txt`;
+      const stamp = Date.now();
+      const out = `captured_d_${stamp}.txt`;
       fs.writeFileSync(out, d);
-      console.log('已保存样本:', out);
+      fs.writeFileSync(`captured_redeem_${stamp}.json`, r.postData);
+      console.log('已保存样本:', out, '(及 redeem 请求体)');
       if (/^[A-Za-z0-9+/]+={0,2}$/.test(d) && !d.startsWith('{')) {
-        console.log('  样本为加密后的 base64（2026-12 起的协议）：请用当次 instrumentation 脚本里的');
-        console.log('  TextEncoder/xorshift 常量解出明文后再更新 capDTemplate，详见 README。');
+        console.log('  样本为加密后的 base64（2026-12 起协议）：请用当次 instrumentation 脚本的');
+        console.log('  TextEncoder/xorshift/ChaCha20 常量解出明文后再更新 capDTemplate，详见 README。');
         return;
       }
       const parsed = JSON.parse(d);

@@ -239,6 +239,22 @@ func buildInstr(encoded string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 2026-12 底新协议：布局表 T 随机化 + 探测数组 + ChaCha20 压缩加密
+	if _, ok := parseCapLayoutV4(js); ok {
+		d, err := buildCapV4(js)
+		if err != nil {
+			return nil, err
+		}
+		mixed, err := mixCapState(js, state, d)
+		if err != nil {
+			return nil, err
+		}
+		enc, err := encodeInstrDV4(js, d)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"i": nm[1], "state": mixed, "d": enc}, nil
+	}
 	if mixed, d, err := buildInstrNew(js, state); err == nil {
 		return map[string]any{"i": nm[1], "state": mixed, "d": encodeInstrD(js, d)}, nil
 	} else if reInstrDEnc.MatchString(js) {

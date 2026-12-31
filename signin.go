@@ -16,7 +16,7 @@ const (
 	checkinURL = "https://sb.sb/checkin/"
 	// userAgent 需与 capDTemplate 中的 UA 一致（人机验证指纹载荷 d 会带上该值，
 	// 服务端会比对请求头与载荷；旧值带 Electron 标记，会被判为自动化环境）
-	userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+	userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
 )
 
 // SigninResult 单次签到结果

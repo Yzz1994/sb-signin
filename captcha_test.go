@@ -326,37 +326,8 @@ func TestCapDTemplateMatchesSample(t *testing.T) {
 		t.Errorf("模板与真实样本不一致：\n got len=%d\n want len=%d", len(gb), len(wb))
 	}
 
-	// 载荷内各处 UA 必须与请求头 UA 一致（服务端会交叉比对）
-	var full struct {
-		UA string `json:"ua"`
-		P  struct {
-			UA      string `json:"ua"`
-			MainNav struct {
-				UA string `json:"ua"`
-			} `json:"mainNav"`
-			WorkerNav struct {
-				UA string `json:"ua"`
-			} `json:"workerNav"`
-		} `json:"p"`
-		HP struct {
-			Nav struct {
-				UA string `json:"ua"`
-			} `json:"nav"`
-		} `json:"hp"`
-	}
-	if err := json.Unmarshal([]byte(capDTemplate), &full); err != nil {
-		t.Fatalf("模板解析失败: %v", err)
-	}
-	for name, ua := range map[string]string{
-		"p.ua":           full.P.UA,
-		"p.mainNav.ua":   full.P.MainNav.UA,
-		"p.workerNav.ua": full.P.WorkerNav.UA,
-		"hp.nav.ua":      full.HP.Nav.UA,
-	} {
-		if ua != userAgent {
-			t.Errorf("%s = %q 与请求头 userAgent %q 不一致", name, ua, userAgent)
-		}
-	}
+	// 注意：旧版明文模板（2026-12-22）已被 2026-12-底的新协议布局模板取代，
+	// 当前生效的模板是 testdata/cap_values_v4.json，UA 一致性由 TestCapV4TemplateConsistency 校验。
 }
 
 // TestEncodeInstrD 校验 d 的加密封装与脚本内实现逐字节一致

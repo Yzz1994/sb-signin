@@ -9,7 +9,7 @@ Go 实现的常驻签到服务，**支持多账号 + Web 可视化配置 + 浏�
 - ✅ 多账号：每个账号独立 Cookie、启用开关、签到统计（连续/本月/累计/最长）
 - ✅ Web 管理页面：可视化增删改查账号、手动签到、配置签到时间、查看日志
 - ✅ 定时签到：常驻运行，每天到点自动签到所有启用账号
-- ✅ 自动人机验证：内置 cap.js 工作量证明（PoW）求解与验证脚本复刻（已适配 2026-12 新版 instrumentation 协议：state 混叠 + 环境指纹载荷 d + 每 challenge 随机字段别名/加密），全自动通过签到前的人机验证
+- ✅ 自动人机验证：内置 cap.js 工作量证明（PoW）求解与验证脚本复刻（已适配 2026-12 底新版 instrumentation 协议：布局表 T 随机重排 + 49 项环境探测数组 + state 混叠 + deflate/ChaCha20 加密载荷），全自动通过签到前的人机验证
 - ✅ 系统代理感知：自动读取 Windows 系统代理设置（浏览器同款行为）；论坛对部分地区做了访问限制，需代理环境的用户无需额外配置
 - ✅ 微信通知：通过 Server酱 推送签到结果到微信（成功/失败/失效均推送）
 - ✅ Telegram 通知：通过 Telegram Bot 推送签到结果（与微信独立开关，可同时启用），支持自动获取 Chat ID
@@ -117,38 +117,50 @@ LIVE_SIGNIN=1 go test -run TestLiveDoSignin -v .       # 用 data.json 首个账
 
 ### 人机验证被拒时如何更新指纹载荷
 
-论坛使用 cap.js 人机验证。**2026-12 起**该服务端每次 challenge 都会：
+论坛使用 cap.js 人机验证。**2026-12 底**协议已升级为（见 `captcha_v4.go`）：
 
-- 把 d 的顶层字段（`v/el/p/hp/ag/...`）和指纹字段（`ua/mainNav/sg/...`）随机重命名为别名（`k` + base36 哈希）；
-- 用随机种子把 d 加密成 base64 串上报。
+- 每次 challenge 随机构造一张布局表 `T`（嵌套数组）与哈希种子，把 d 明文各层
+  字段/探测项的顺序全部重排（对象字段名以 `fnv(name,seed)>>>16` 匹配）；
+- 探测项扩展为 49 个（UA/屏幕/画布/webgl/字体/音频/GPU 等），`sg` 控制信号探测
+  为 36 项对象数组（顺序由脚本收集器数组决定）；
+- 上报前把 d 明文做 deflate(zlib) 压缩 + ChaCha20 加密（12 字节随机 nonce 前置）
+  再 base64（4 常量 + 8 key 字每个 challenge 随机，需从脚本解析）；
+- state 仍为原始 4 值与 d 明文的 FNV 混叠结果。
 
-因此**不能再硬编码一份抓包样本**：程序会从下发的 instrumentation 脚本里
-反推布局种子、还原出本次 challenge 的字段别名，再按别名构造 d 并加密
-（见 `captcha.go` 的 `capLayoutSeed` / `buildCapD`）。若以后再次报
-`Blocked by instrumentation (failed_challenge / automated_browser_detected)`，
-先看错误文案区分原因：
+指纹取值来自一份真实 Edge 采样，保存在 `testdata/cap_values_v4.json`（语义名 → 标准值，
+字段名与真实浏览器一致，脚本每次只随机布局/下标/常量）。程序按脚本随机布局重建 d 明文并加密。
+
+若以后再次报 `Blocked by instrumentation (failed_challenge / automated_browser_detected)`：
 
 - `failed_challenge`（Wrong browser check answer）：d 的字段/序列化/state 与脚本不一致，
   多半是 cap.js 又改了协议结构，用下面的流程重新采样；
 - `automated_browser_detected`：指纹数据本身被识破，需要换一份真实浏览器指纹。
 
-重新采样指纹（只在模板数据失真时需要）：
+重新采样指纹：
 
 ```bash
-# 打开签到页并截图，再按截图里的「点击验证你不是机器人」坐标自动点击
+# 打开签到页/登录页并截图，再按截图里的「点击验证你不是机器人」坐标自动点击
 node tools/cap_probe.js
-CLICK_XY=700,403 node tools/cap_probe.js
+CLICK_XY=669,403 node tools/cap_probe.js
 ```
 
-工具会在当前目录生成 `captured_d_*.txt`（即 redeem 请求体中的 `instr.d`）。
-新版 d 是 base64 密文，解出明文后确认 `ag` 为空、`hp.cdp` 为 `false`，然后：
+工具会在当前目录生成：
 
-1. 用该**标准字段名**的明文替换 `captcha.go` 中的 `capDTemplate`
-2. 把 `signin.go` 的 `userAgent` 同步为样本里的 UA（`go test -run TestCapDTemplateMatchesSample` 会校验一致性）
-3. 把当次下发的脚本保存为 `testdata/instr_v3.js`，跑 `go test ./...` 验证布局反推与序列化
+- `captured_challenge_<ts>.json`：当次 challenge 响应（含下发脚本）
+- `captured_d_<ts>.txt`：redeem 请求体中的 `instr.d`（ChaCha20 密文 base64）
+- `captured_redeem_<ts>.json`：完整 redeem 请求体
+
+拿到样本后：
+
+1. 解出脚本（flate）与 d 明文（ChaCha20 + zlib；`captcha_v4.go` 的 `chacha20V4` 可复用），
+   把每项探测的语义值整理进 `testdata/cap_values_v4.json`
+2. 把 `signin.go` 的 `userAgent` 同步为样本里的 UA（`go test -run TestCapV4TemplateConsistency` 会校验一致性）
+3. 把当次下发的脚本保存为 `testdata/instr_v4.js`、密文保存为 `testdata/captured_d_v4_enc.txt`、
+   明文保存为 `testdata/captured_d_v4_plain.json`，跑 `go test ./...` 验证重建明文与样本一致
 4. 跑 `LIVE_CAP=1 go test -run TestLiveSolveCaptcha -v .` 确认能换取 cap-token
 
-> 采样工具只启用 CDP 的 Network/Page/Input 域，**不能启用 Runtime 域**：验证脚本会用 `console.debug` + `Error.prepareStackTrace` 陷阱探测调试器，探测到会直接上报 `blocked:true`，样本即失效。
+> 采样工具只启用 CDP 的 Network/Page/Input 域，**不能启用 Runtime 域**：验证脚本会用
+> `console.debug` + `Error.prepareStackTrace` 陷阱探测调试器，探测到会直接上报，样本即失效。
 
 ### 2. 添加账号（二选一）
 
